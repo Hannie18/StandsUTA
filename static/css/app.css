@@ -1,4 +1,4 @@
-/* Zona con sesión iniciada. Usa las variables de style.css */
+/* ESTRUCTURA PRINCIPAL: MENÚ LATERAL FIJO + ÁREA DE CONTENIDO */
 .app { display: grid; grid-template-columns: 240px 1fr; min-height: 100vh; }
 
 /* Navegación */

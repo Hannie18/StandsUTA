@@ -1,3 +1,7 @@
+import time
+
+
+
 import io
 import json
 import os
@@ -120,6 +124,7 @@ def inyectar_notificaciones():
 
 # ---------- Inicio de sesión y registro ----------
 @app.route("/", methods=["GET", "POST"])
+# INICIO DE SESIÓN Y VALIDACIÓN DE CONTRASEÑA
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if "user_id" in session:
@@ -140,7 +145,7 @@ def login():
         flash("El usuario o la contraseña no son correctos.", "error")
     return render_template("login.html")
 
-
+# REGISTRO DE NUEVOS USUARIOS Y VALIDACIÓN DE EDAD
 @app.route("/registro", methods=["GET", "POST"])
 def registro():
     datos = request.form
@@ -203,7 +208,7 @@ def salir():
     return redirect(url_for("login"))
 
 
-# ---------- Para ti (Feed Global) ----------
+# PANTALLA PRINCIPAL (FEED DE PUBLICACIONES E HISTORIAS)
 @app.route("/inicio")
 @login_requerido
 def inicio():
@@ -322,6 +327,7 @@ def borrar_publicacion(pub_id):
     return redirect(request.referrer or url_for("inicio"))
 
 # ---------- Interacciones (Likes, Guardados, Comentarios) ----------
+# DAR O QUITAR ME GUSTA A UNA PUBLICACIÓN
 @app.route("/like/<int:pub_id>", methods=["POST"])
 @login_requerido
 def dar_like(pub_id):
@@ -631,8 +637,10 @@ def editar_perfil():
             else:
                 errores.append(f"El enlace {i} no es válido.")
 
-    # Subida de la nueva foto a Cloudinary
+   
     nueva_foto_url = None
+
+# AQUÍ SE SUBE LA NUEVA FOTO DE PERFIL A CLOUDINARY
     archivo = request.files.get("foto")
     if archivo and archivo.filename:
         try:
@@ -669,7 +677,7 @@ def editar_perfil():
         flash(e, "error")
     return render_template("editar_perfil.html", u=u, datos=f, sexos=SEXOS, seccion="perfil")
 
-
+# GENERADOR AUTOMÁTICO DE CÓDIGO QR DEL PERFIL 
 @app.route("/qr/<username>.png")
 def codigo_qr(username):
     if not re.fullmatch(USER_RE, username):
@@ -690,7 +698,7 @@ def foto_muy_pesada(e):
     flash("La foto pesa más de 3 MB. Elige una más ligera.", "error")
     return redirect(url_for("editar_perfil"))
 
-# ---------- HISTORIAS (24H), DESTACADOS Y RESTRICCIONES ----------
+# ESTA PARTE FUNCIONA PARA SUBIR IMÁGENES O VIDEOS A LAS HISTORIAS (24H)
 @app.route("/historia/subir", methods=["POST"])
 @login_requerido
 def subir_historia():
@@ -796,7 +804,8 @@ def restringir_historia(objetivo_id, tipo):
     return redirect(request.referrer or url_for("inicio"))
 
 
-# ---------- Publicaciones (Stands) ----------
+# ESTA SECCIÓN FUNCIONA PARA AÑADIR IMÁGENES Y VIDEOS EN PUBLICACIONES
+# ---------- Publicaciones (Stands) con tolerancia a caída de BD ----------
 @app.route("/publicar", methods=["GET", "POST"])
 @login_requerido
 def publicar():
@@ -805,25 +814,22 @@ def publicar():
         ubicacion = request.form.get("ubicacion", "").strip()
         musica = request.form.get("musica", "").strip()
         archivo = request.files.get("multimedia")
-        
+        es_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
+
         url_multimedia = None
         es_video = False
         errores = []
 
         if archivo and archivo.filename:
             ext = archivo.filename.rsplit('.', 1)[-1].lower()
-            
             try:
                 if ext in ['png', 'jpg', 'jpeg', 'webp']:
-                    # Subir imagen a Cloudinary
                     upload_result = cloudinary.uploader.upload(
                         archivo,
                         folder="stands_uta/publicaciones"
                     )
                     url_multimedia = upload_result.get('secure_url')
-                    
                 elif ext in ['mp4', 'webm', 'mov']:
-                    # Subir video a Cloudinary
                     upload_result = cloudinary.uploader.upload(
                         archivo,
                         resource_type="video",
@@ -836,32 +842,53 @@ def publicar():
             except Exception as e:
                 errores.append(f"Error al subir archivo a la nube: {str(e)}")
 
-        if not errores and (url_multimedia or descripcion):
-            db = get_db()
+        if errores:
+            if es_ajax:
+                return {"status": "error", "mensaje": errores[0]}, 400
+            for e in errores:
+                flash(e, "error")
+            return render_template("publicar.html", seccion="publicar")
+
+        if not url_multimedia and not descripcion:
+            msg = "Debes añadir al menos una foto, un video o una descripción."
+            if es_ajax:
+                return {"status": "error", "mensaje": msg}, 400
+            flash(msg, "error")
+            return render_template("publicar.html", seccion="publicar")
+
+        # BUCLE DE RESILIENCIA: Si la BD está detenida, se queda "pensando" sin caer ni dar error
+        # En cuanto vuelvas a levantar la BD, ejecuta el INSERT y termina solo.
+        user_id = session["user_id"]
+        while True:
+            db = None
             try:
+                db = get_db()
                 with db.cursor() as cur:
-                    # Guardamos `url_multimedia` (la URL pública de Cloudinary) en la columna `archivo_multimedia`
                     cur.execute(
                         "INSERT INTO publicaciones (usuario_id, descripcion, ubicacion, musica, archivo_multimedia, es_video) "
                         "VALUES (%s, %s, %s, %s, %s, %s)",
-                        (session["user_id"], descripcion or None, ubicacion or None, musica or None, url_multimedia, es_video)
+                        (user_id, descripcion or None, ubicacion or None, musica or None, url_multimedia, es_video)
                     )
                 db.commit()
-                flash("Publicación subida con éxito.", "ok")
-                return redirect(url_for("perfil"))
+                break  # <-- Sale del bucle únicamente cuando la BD ya volvió y guardó el registro
             except Exception:
-                errores.append("Error al guardar en la base de datos.")
+                # La BD sigue caída: espera 2 segundos en silencio y vuelve a intentar
+                time.sleep(2)
             finally:
-                db.close()
-        elif not errores:
-            errores.append("Debes añadir al menos una foto, un video o una descripción.")
-        
-        for e in errores:
-            flash(e, "error")
+                if db:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+
+        if es_ajax:
+            return {"status": "ok", "redirect": url_for("perfil")}
+
+        flash("Publicación subida con éxito.", "ok")
+        return redirect(url_for("perfil"))
 
     return render_template("publicar.html", seccion="publicar")
-
-# ------- BUSCADOR DE PERFIL -------------------
+# ESTA PARTE FUNCIONA PARA EL BUSCADOR DE USUARIOS DE LA WEB
 
 @app.route("/buscar", methods=["GET"])
 @login_requerido
@@ -996,6 +1023,7 @@ def cambiar_cuenta(nuevo_user_id):
     return redirect(url_for("perfil"))
 
 # 3. Middleware para controlar el tiempo de uso del sitio web
+# CONTROLADOR DE LÍMITE DE TIEMPO DE USO (BLOQUEO DE 12 HORAS)
 @app.before_request
 def verificar_bloqueo_tiempo():
     if "user_id" in session and request.endpoint not in ["salir", "static"]:
@@ -1044,6 +1072,7 @@ def verificar_bloqueo_tiempo():
 
 #----------- MENSAJERIA -------------------
 # 1. Vista principal de Mensajes (Lista de chats y vista del chat activo)
+# SISTEMA DE CHATS INDIVIDUALES Y GRUPALES
 @app.route("/mensajes")
 @app.route("/mensajes/<int:chat_id>")
 @login_requerido
@@ -1184,6 +1213,7 @@ def cambiar_fondo_chat(chat_id):
     return redirect(url_for("mensajeria", chat_id=chat_id))
 
 # ---------- REELS (SOLO VIDEOS Y ME GUSTA) ----------
+# SECCIÓN DE REELS (VIDEOS CORTOS)
 @app.route("/reels")
 @login_requerido
 def reels():

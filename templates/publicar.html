@@ -18,4 +18,51 @@
 
     <button class="boton" type="submit">Publicar Stand</button>
   </form>
+
+  <script>
+document.addEventListener("DOMContentLoaded", () => {
+  const form = document.querySelector("form");
+  const btnSubmit = form.querySelector('button[type="submit"]');
+
+  if (!form || !btnSubmit) return;
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault(); // Evita que la página se recargue o muestre pantalla de error
+
+    const textoOriginal = btnSubmit.textContent;
+    btnSubmit.disabled = true;
+    btnSubmit.textContent = "Publicando stand... ⏳";
+    btnSubmit.style.opacity = "0.75";
+
+    const formData = new FormData(form);
+
+    try {
+      // Se queda esperando pacientemente mientras Python reintenta conectar con MySQL
+      const respuesta = await fetch(form.action || "/publicar", {
+        method: "POST",
+        headers: {
+          "X-Requested-With": "XMLHttpRequest"
+        },
+        body: formData
+      });
+
+      const data = await respuesta.json();
+
+      if (respuesta.ok && data.status === "ok") {
+        btnSubmit.textContent = "¡Publicado! Redirigiendo...";
+        // En cuanto la BD volvió y guardó, entra solo al perfil sin presionar F5
+        window.location.href = data.redirect;
+      } else {
+        alert(data.mensaje || "No se pudo validar la publicación.");
+        btnSubmit.disabled = false;
+        btnSubmit.textContent = textoOriginal;
+        btnSubmit.style.opacity = "1";
+      }
+    } catch (err) {
+      // Si se cortó la red local, reintenta automáticamente en 2 segundos
+      setTimeout(() => form.dispatchEvent(new Event("submit")), 2000);
+    }
+  });
+});
+</script>
 {% endblock %}
