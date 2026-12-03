@@ -2,8 +2,10 @@
 {% block titulo %}Crear Stand · StandsUTA{% endblock %}
 {% block contenido %}
   <h1>Crear nuevo Stand</h1>
-  
-  <form method="post" enctype="multipart/form-data" class="formulario">
+
+  <p id="errores-publicar" class="aviso error" role="alert" hidden></p>
+
+  <form method="post" enctype="multipart/form-data" class="formulario" id="form-publicar">
     <label for="multimedia">Foto o Video (Max 15MB)</label>
     <input type="file" id="multimedia" name="multimedia" accept="image/*,video/mp4,video/webm" required>
 
@@ -19,50 +21,87 @@
     <button class="boton" type="submit">Publicar Stand</button>
   </form>
 
-  <script>
-document.addEventListener("DOMContentLoaded", () => {
-  const form = document.querySelector("form");
-  const btnSubmit = form.querySelector('button[type="submit"]');
+  <!-- Pantalla de espera: aparece al publicar y se queda "pensando" si no hay base -->
+  <div id="overlay-publicando" class="overlay-bd" hidden>
+    <div class="overlay-caja">
+      <div class="spinner"></div>
+      <p><strong>Publicando tu Stand…</strong></p>
+      <p class="overlay-sub" id="overlay-sub"></p>
+      <button type="button" class="overlay-cancelar" id="overlay-cancelar">Cancelar</button>
+    </div>
+  </div>
+{% endblock %}
 
-  if (!form || !btnSubmit) return;
+{% block scripts %}
+<script>
+(function () {
+  const form = document.getElementById("form-publicar");
+  const overlay = document.getElementById("overlay-publicando");
+  const sub = document.getElementById("overlay-sub");
+  const caja = document.getElementById("errores-publicar");
+  const URL_ESTADO = "{{ url_for('estado_bd') }}";
+  const ESPERA_MS = 2000;
+  let enCurso = false, cancelado = false;
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault(); // Evita que la página se recargue o muestre pantalla de error
+  const dormir = ms => new Promise(r => setTimeout(r, ms));
 
-    const textoOriginal = btnSubmit.textContent;
-    btnSubmit.disabled = true;
-    btnSubmit.textContent = "Publicando stand... ⏳";
-    btnSubmit.style.opacity = "0.75";
-
-    const formData = new FormData(form);
-
+  async function baseLista() {
     try {
-      // Se queda esperando pacientemente mientras Python reintenta conectar con MySQL
-      const respuesta = await fetch(form.action || "/publicar", {
-        method: "POST",
-        headers: {
-          "X-Requested-With": "XMLHttpRequest"
-        },
-        body: formData
-      });
+      const r = await fetch(URL_ESTADO + "?t=" + Date.now(), { cache: "no-store" });
+      return (await r.json()).ok === true;
+    } catch (_) { return false; }   // servidor o red no responden: seguimos esperando
+  }
 
-      const data = await respuesta.json();
+  function terminar() { overlay.hidden = true; enCurso = false; }
 
-      if (respuesta.ok && data.status === "ok") {
-        btnSubmit.textContent = "¡Publicado! Redirigiendo...";
-        // En cuanto la BD volvió y guardó, entra solo al perfil sin presionar F5
-        window.location.href = data.redirect;
-      } else {
-        alert(data.mensaje || "No se pudo validar la publicación.");
-        btnSubmit.disabled = false;
-        btnSubmit.textContent = textoOriginal;
-        btnSubmit.style.opacity = "1";
-      }
-    } catch (err) {
-      // Si se cortó la red local, reintenta automáticamente en 2 segundos
-      setTimeout(() => form.dispatchEvent(new Event("submit")), 2000);
+  function mostrarErrores(lista) {
+    caja.textContent = lista.join(" ");
+    caja.hidden = false;
+  }
+
+  document.getElementById("overlay-cancelar").addEventListener("click", () => { cancelado = true; });
+
+  form.addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    if (enCurso) return;
+    enCurso = true; cancelado = false;
+    caja.hidden = true; sub.textContent = ""; overlay.hidden = false;
+
+    const datos = new FormData(form);   // guarda el archivo en memoria: no hay que volver a elegirlo
+    let urlPrevia = null;
+
+    while (!cancelado) {
+      try {
+        // 1) Esperar a que la base de datos responda (aquí se queda "pensando")
+        if (await baseLista()) {
+          sub.textContent = "";
+          if (urlPrevia) datos.set("url_previa", urlPrevia);
+
+          // 2) Enviar la publicación
+          const r = await fetch(form.action || location.href, {
+            method: "POST", body: datos, credentials: "same-origin",
+            headers: { "X-Requested-With": "fetch" }
+          });
+          if (r.redirected) { location.href = r.url; return; }   // p. ej. la sesión expiró
+          let j = null;
+          try { j = await r.json(); } catch (_) {}
+
+          if (r.ok && j && j.ok) { location.href = j.redirect; return; }       // listo
+          if (r.status === 400 && j && j.errores) {                           // error de validación real
+            terminar(); mostrarErrores(j.errores); return;
+          }
+          if (!(r.status === 503 || (j && j.db_caida))) {                     // error que no es de la base
+            terminar(); mostrarErrores(["No se pudo publicar. Intenta de nuevo."]); return;
+          }
+          if (j && j.url_previa) urlPrevia = j.url_previa;   // el archivo ya está en la nube
+        }
+      } catch (_) { /* sin conexión con el servidor: se reintenta */ }
+
+      sub.textContent = "Esperando a que la base de datos vuelva… no cierres ni actualices esta página.";
+      await dormir(ESPERA_MS);
     }
+    terminar();
   });
-});
+})();
 </script>
 {% endblock %}

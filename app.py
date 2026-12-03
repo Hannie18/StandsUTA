@@ -1,7 +1,3 @@
-import time
-
-
-
 import io
 import json
 import os
@@ -10,12 +6,13 @@ from datetime import date, datetime
 from functools import wraps
 from urllib.parse import urlparse
 from uuid import uuid4
-from conexion import obtener_conexion
+from conexion import (obtener_conexion, bd_disponible, marcar_bd_caida,
+                      es_error_de_conexion)
 
 import pymysql
 import qrcode
 from flask import (Flask, abort, flash, redirect, render_template, request,
-                   send_file, session, url_for)
+                   send_file, session, url_for, jsonify)
 from PIL import Image
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -109,7 +106,7 @@ def crear_notificacion(usuario_destino_id, emisor_id, tipo, referencia_id=None):
 
 @app.context_processor
 def inyectar_notificaciones():
-    if "user_id" not in session:
+    if "user_id" not in session or not bd_disponible():
         return {"notif_no_leidas": 0}
     try:
         db = get_db()
@@ -120,6 +117,34 @@ def inyectar_notificaciones():
         return {"notif_no_leidas": total}
     except Exception:
         return {"notif_no_leidas": 0}
+
+
+# ---------- Base de datos caída: esperar y reconectar solo ----------
+def _es_fetch():
+    return request.headers.get("X-Requested-With") == "fetch" or request.is_json
+
+
+@app.route("/estado_bd")
+def estado_bd():
+    """La página consulta esto cada pocos segundos para saber si la base ya volvió."""
+    resp = jsonify(ok=bd_disponible(forzar=True))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.errorhandler(pymysql.err.OperationalError)
+@app.errorhandler(pymysql.err.InterfaceError)
+def base_no_disponible(e):
+    if not es_error_de_conexion(e):
+        raise e  # no es un problema de conexión: que se vea el error real
+    marcar_bd_caida()
+    if _es_fetch():
+        return jsonify(db_caida=True), 503
+    if request.method == "GET":
+        # Página "Reconectando…": se recarga sola cuando la base vuelve (sin F5)
+        return render_template("reconectando.html"), 503
+    flash("Sin conexión con la base de datos. Intenta de nuevo en unos segundos.", "error")
+    return redirect(request.referrer or url_for("inicio"))
 
 
 # ---------- Inicio de sesión y registro ----------
@@ -805,31 +830,49 @@ def restringir_historia(objetivo_id, tipo):
 
 
 # ESTA SECCIÓN FUNCIONA PARA AÑADIR IMÁGENES Y VIDEOS EN PUBLICACIONES
-# ---------- Publicaciones (Stands) con tolerancia a caída de BD ----------
 @app.route("/publicar", methods=["GET", "POST"])
 @login_requerido
 def publicar():
     if request.method == "POST":
+        es_ajax = _es_fetch()
         descripcion = request.form.get("descripcion", "").strip()
         ubicacion = request.form.get("ubicacion", "").strip()
         musica = request.form.get("musica", "").strip()
         archivo = request.files.get("multimedia")
-        es_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
-        url_multimedia = None
-        es_video = False
+        # Si un intento anterior ya subió el archivo a Cloudinary pero la base
+        # estaba caída, el navegador nos devuelve esa URL para no subirlo otra vez.
+        url_multimedia = request.form.get("url_previa", "").strip() or None
+        if url_multimedia and not url_multimedia.startswith("https://res.cloudinary.com/"):
+            url_multimedia = None
+        es_video = bool(url_multimedia and "/video/upload/" in url_multimedia)
         errores = []
 
-        if archivo and archivo.filename:
+        def base_caida(url_previa=None):
+            marcar_bd_caida()
+            if es_ajax:
+                return jsonify(db_caida=True, url_previa=url_previa), 503
+            flash("Sin conexión con la base de datos. Intenta de nuevo en unos segundos.", "error")
+            return redirect(request.url)
+
+        if archivo and archivo.filename and not url_multimedia:
+            # No gastar una subida a la nube si la base no está disponible
+            if not bd_disponible(forzar=True):
+                return base_caida()
+
             ext = archivo.filename.rsplit('.', 1)[-1].lower()
+
             try:
                 if ext in ['png', 'jpg', 'jpeg', 'webp']:
+                    # Subir imagen a Cloudinary
                     upload_result = cloudinary.uploader.upload(
                         archivo,
                         folder="stands_uta/publicaciones"
                     )
                     url_multimedia = upload_result.get('secure_url')
+
                 elif ext in ['mp4', 'webm', 'mov']:
+                    # Subir video a Cloudinary
                     upload_result = cloudinary.uploader.upload(
                         archivo,
                         resource_type="video",
@@ -842,52 +885,44 @@ def publicar():
             except Exception as e:
                 errores.append(f"Error al subir archivo a la nube: {str(e)}")
 
-        if errores:
-            if es_ajax:
-                return {"status": "error", "mensaje": errores[0]}, 400
-            for e in errores:
-                flash(e, "error")
-            return render_template("publicar.html", seccion="publicar")
-
-        if not url_multimedia and not descripcion:
-            msg = "Debes añadir al menos una foto, un video o una descripción."
-            if es_ajax:
-                return {"status": "error", "mensaje": msg}, 400
-            flash(msg, "error")
-            return render_template("publicar.html", seccion="publicar")
-
-        # BUCLE DE RESILIENCIA: Si la BD está detenida, se queda "pensando" sin caer ni dar error
-        # En cuanto vuelvas a levantar la BD, ejecuta el INSERT y termina solo.
-        user_id = session["user_id"]
-        while True:
+        if not errores and (url_multimedia or descripcion):
             db = None
             try:
                 db = get_db()
                 with db.cursor() as cur:
+                    # Guardamos `url_multimedia` (la URL pública de Cloudinary) en la columna `archivo_multimedia`
                     cur.execute(
                         "INSERT INTO publicaciones (usuario_id, descripcion, ubicacion, musica, archivo_multimedia, es_video) "
                         "VALUES (%s, %s, %s, %s, %s, %s)",
-                        (user_id, descripcion or None, ubicacion or None, musica or None, url_multimedia, es_video)
+                        (session["user_id"], descripcion or None, ubicacion or None, musica or None, url_multimedia, es_video)
                     )
                 db.commit()
-                break  # <-- Sale del bucle únicamente cuando la BD ya volvió y guardó el registro
-            except Exception:
-                # La BD sigue caída: espera 2 segundos en silencio y vuelve a intentar
-                time.sleep(2)
+                flash("Publicación subida con éxito.", "ok")
+                if es_ajax:
+                    return jsonify(ok=True, redirect=url_for("perfil"))
+                return redirect(url_for("perfil"))
+            except Exception as e:
+                if es_error_de_conexion(e):
+                    # La base se cayó: no es un error para el usuario, el
+                    # navegador esperará y volverá a enviar la publicación.
+                    return base_caida(url_multimedia)
+                errores.append("Error al guardar en la base de datos.")
             finally:
-                if db:
+                if db is not None:
                     try:
                         db.close()
                     except Exception:
                         pass
+        elif not errores:
+            errores.append("Debes añadir al menos una foto, un video o una descripción.")
 
         if es_ajax:
-            return {"status": "ok", "redirect": url_for("perfil")}
-
-        flash("Publicación subida con éxito.", "ok")
-        return redirect(url_for("perfil"))
+            return jsonify(ok=False, errores=errores), 400
+        for e in errores:
+            flash(e, "error")
 
     return render_template("publicar.html", seccion="publicar")
+
 # ESTA PARTE FUNCIONA PARA EL BUSCADOR DE USUARIOS DE LA WEB
 
 @app.route("/buscar", methods=["GET"])
@@ -1054,12 +1089,23 @@ def verificar_bloqueo_tiempo():
             session["tiempo_inicio"] = datetime.now().isoformat()
 
         # Verificar si superó su límite de tiempo
-        db = get_db()
-        with db.cursor() as cur:
-            cur.execute("SELECT limite_tiempo FROM usuarios WHERE id=%s", (user_id,))
-            res = cur.fetchone()
-            limite = res["limite_tiempo"] if res else 0
-        db.close()
+        # (si la base está caída no se puede consultar el límite: se deja pasar
+        #  la petición y el resto de la app se encarga de esperar la reconexión)
+        limite = 0
+        if bd_disponible():
+            try:
+                db = get_db()
+                try:
+                    with db.cursor() as cur:
+                        cur.execute("SELECT limite_tiempo FROM usuarios WHERE id=%s", (user_id,))
+                        res = cur.fetchone()
+                        limite = res["limite_tiempo"] if res else 0
+                finally:
+                    db.close()
+            except Exception as e:
+                if not es_error_de_conexion(e):
+                    raise
+                marcar_bd_caida()
 
         if limite > 0:
             inicio_dt = datetime.fromisoformat(session["tiempo_inicio"])

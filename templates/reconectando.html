@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block titulo %}Reconectando · StandsUTA{% endblock %}
+{% block contenido %}
+  <div style="text-align:center">
+    <div class="spinner"></div>
+    <h1 style="margin-top:1.2rem">Reconectando…</h1>
+    <p>Estamos recuperando la conexión con la base de datos.</p>
+    <p class="overlay-sub">Esta página se actualizará sola cuando todo vuelva a la normalidad.</p>
+  </div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  async function lista() {
+    try {
+      const r = await fetch("{{ url_for('estado_bd') }}?t=" + Date.now(), { cache: "no-store" });
+      return (await r.json()).ok === true;
+    } catch (_) { return false; }
+  }
+  (async function esperar() {
+    while (!(await lista())) { await new Promise(r => setTimeout(r, 2000)); }
+    location.reload();   // vuelve a cargar solo, sin que el usuario haga nada
+  })();
+})();
+</script>
+{% endblock %}

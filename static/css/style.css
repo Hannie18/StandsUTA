@@ -109,3 +109,29 @@ a { color: var(--rojo); font-weight: 600; }
   .lema { display: none; }
   .logo { font-size: 2.6rem; }
 }
+
+
+/* ---------- Esperando la base de datos (sin errores, sin F5) ---------- */
+.overlay-bd {
+  position: fixed; inset: 0; z-index: 9999;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(42, 14, 12, .55); backdrop-filter: blur(3px);
+}
+.overlay-bd[hidden] { display: none; }
+.overlay-caja {
+  background: #fff; color: var(--negro); border-radius: 18px;
+  padding: 2rem 2.2rem; max-width: 380px; text-align: center;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, .3);
+}
+.overlay-caja p { margin: .6rem 0 0; }
+.overlay-sub { font-size: .88rem; opacity: .7; min-height: 1.2em; }
+.overlay-cancelar {
+  margin-top: 1rem; background: none; border: 0; cursor: pointer;
+  color: var(--vino); text-decoration: underline; font: inherit; font-size: .9rem;
+}
+.spinner {
+  width: 46px; height: 46px; margin: 0 auto;
+  border: 5px solid var(--rosa); border-top-color: var(--coral);
+  border-radius: 50%; animation: girar 0.9s linear infinite;
+}
+@keyframes girar { to { transform: rotate(360deg); } }
